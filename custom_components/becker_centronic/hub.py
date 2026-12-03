@@ -294,22 +294,33 @@ class BeckerHub:
     # ---------------------------------------------------------------- sending
 
     def _queue_command(
-        self, unit: int, channel: int, command: Command, quiet: float = 0.0
+        self,
+        unit: int,
+        channel: int,
+        command: Command,
+        quiet: float = 0.0,
+        *,
+        repeat: bool = False,
     ) -> None:
         """Encode one command with the next increment and queue it.
 
         `quiet` keeps that many seconds free of other frames on air before and
-        after this one.
+        after this one. `repeat` queues the identical frame (same increment) a
+        second time right after it, like a held remote button: a receiver that
+        missed the first frame gets a second chance, one that heard it ignores
+        the already accepted increment.
         """
         increment = self.store.take_increment(unit, channel)
         packet = encode_packet(self.store.unit_code(unit), increment, channel, command)
-        try:
-            self._queue.put_nowait((packet, quiet))
-        except asyncio.QueueFull as err:
-            raise HomeAssistantError(
-                "Becker Centronic command queue is full; the stick seems unresponsive"
-            ) from err
-        self._record_packet("tx", unit, channel, command.name.lower())
+        for _ in range(2 if repeat else 1):
+            try:
+                self._queue.put_nowait((packet, quiet))
+            except asyncio.QueueFull as err:
+                raise HomeAssistantError(
+                    "Becker Centronic command queue is full; "
+                    "the stick seems unresponsive"
+                ) from err
+            self._record_packet("tx", unit, channel, command.name.lower())
 
     async def async_send_sequence(
         self,
@@ -318,17 +329,20 @@ class BeckerHub:
         commands: Iterable[Command],
         *,
         resync_if_needed: bool = True,
+        repeat: bool = False,
     ) -> None:
         """Queue a sequence of commands, resyncing the receiver first if needed.
 
         Everything is queued at once, so no frame of another cover lands between
-        a resync's HALTs or between them and the command.
+        a resync's HALTs or between them and the command. `repeat` sends each
+        command frame twice with the same increment; the resync HALTs are never
+        repeated, their series needs consecutive increments.
         """
         self._ensure_unit_seeded(unit)
         if resync_if_needed and self._needs_resync(unit, channel):
             self._queue_resync_ritual(unit, channel)
         for command in commands:
-            self._queue_command(unit, channel, command)
+            self._queue_command(unit, channel, command, repeat=repeat)
 
     def _ensure_unit_seeded(self, unit: int) -> None:
         if not self.store.is_configured(unit):
@@ -368,25 +382,39 @@ class BeckerHub:
 
     # Cover commands
 
-    async def async_move_up(self, unit: int, channel: int) -> None:
+    async def async_move_up(
+        self, unit: int, channel: int, *, repeat: bool = False
+    ) -> None:
         """Move the cover up."""
-        await self.async_send_sequence(unit, channel, (Command.UP,))
+        await self.async_send_sequence(unit, channel, (Command.UP,), repeat=repeat)
 
-    async def async_move_down(self, unit: int, channel: int) -> None:
+    async def async_move_down(
+        self, unit: int, channel: int, *, repeat: bool = False
+    ) -> None:
         """Move the cover down."""
-        await self.async_send_sequence(unit, channel, (Command.DOWN,))
+        await self.async_send_sequence(unit, channel, (Command.DOWN,), repeat=repeat)
 
-    async def async_halt(self, unit: int, channel: int) -> None:
+    async def async_halt(
+        self, unit: int, channel: int, *, repeat: bool = False
+    ) -> None:
         """Stop the cover."""
-        await self.async_send_sequence(unit, channel, (Command.HALT,))
+        await self.async_send_sequence(unit, channel, (Command.HALT,), repeat=repeat)
 
-    async def async_move_up_intermediate(self, unit: int, channel: int) -> None:
+    async def async_move_up_intermediate(
+        self, unit: int, channel: int, *, repeat: bool = False
+    ) -> None:
         """Move the cover to the upper intermediate (ventilation) position."""
-        await self.async_send_sequence(unit, channel, (Command.UP_INTERMEDIATE,))
+        await self.async_send_sequence(
+            unit, channel, (Command.UP_INTERMEDIATE,), repeat=repeat
+        )
 
-    async def async_move_down_intermediate(self, unit: int, channel: int) -> None:
+    async def async_move_down_intermediate(
+        self, unit: int, channel: int, *, repeat: bool = False
+    ) -> None:
         """Move the cover to the lower intermediate (sun protection) position."""
-        await self.async_send_sequence(unit, channel, (Command.DOWN_INTERMEDIATE,))
+        await self.async_send_sequence(
+            unit, channel, (Command.DOWN_INTERMEDIATE,), repeat=repeat
+        )
 
     # Pairing and maintenance
 

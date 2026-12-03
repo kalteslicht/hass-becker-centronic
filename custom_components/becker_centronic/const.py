@@ -31,6 +31,7 @@ CONF_INTERMEDIATE_POSITION_DOWN = "intermediate_position_down"
 CONF_TRACK_INTERMEDIATE = "track_intermediate"
 CONF_REMOTE_IDS = "remote_ids"
 CONF_VALUE_TEMPLATE = "value_template"
+CONF_SEND_TWICE = "send_twice"
 
 # Defaults
 DEFAULT_PORT = 5000

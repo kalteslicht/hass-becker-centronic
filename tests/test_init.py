@@ -9,7 +9,13 @@ from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.becker_centronic.const import DOMAIN
-from custom_components.becker_centronic.protocol import Command, encode_packet
+from custom_components.becker_centronic.protocol import (
+    DEFAULT_TRAIN_VARIANT,
+    REMOVE_SEQUENCE,
+    TRAIN_SEQUENCES,
+    Command,
+    encode_packet,
+)
 
 SOCKET_DATA = {"connection": "socket", "host": "pi.local", "port": 5000}
 
@@ -315,3 +321,176 @@ async def test_resync_button_follows_connection(
             break
         await asyncio.sleep(0.05)
     assert hass.states.get("button.kitchen_resync").state != "unavailable"
+
+
+# ------------------------------------------------------- send each command twice
+
+SEND_TWICE_SUBENTRY = ConfigSubentryData(
+    data={**COVER_SUBENTRY["data"], "send_twice": True},
+    subentry_id="coversub1",
+    subentry_type="cover",
+    title="Kitchen",
+    unique_id="1:2",
+)
+
+
+@pytest.fixture
+def short_tx_gap():
+    """Shorten the gap between frames to keep the tests fast."""
+    with patch("custom_components.becker_centronic.hub.TX_GAP", 0.05):
+        yield
+
+
+async def _sent_after_settling(writer, minimum_calls: int) -> list[bytes]:
+    """Wait for the expected writes, then make sure no further frame follows."""
+    await _wait_for_write(writer, minimum_calls=minimum_calls)
+    await asyncio.sleep(0.3)
+    return [call.args[0] for call in writer.write.call_args_list]
+
+
+@pytest.mark.parametrize(
+    "subentry",
+    [
+        COVER_SUBENTRY,
+        ConfigSubentryData(
+            data={**COVER_SUBENTRY["data"], "send_twice": False},
+            subentry_id="coversub1",
+            subentry_type="cover",
+            title="Kitchen",
+            unique_id="1:2",
+        ),
+    ],
+    ids=["without_key", "off"],
+)
+async def test_send_twice_off_sends_each_command_once(
+    hass: HomeAssistant, hass_storage: dict, mock_stick, short_tx_gap, subentry
+) -> None:
+    """Covers without the option (or with it off) send every command once."""
+    _reader, writer = mock_stick
+    entry = await _setup_entry(hass, hass_storage, subentries=[subentry])
+
+    for service in ("open_cover", "stop_cover", "close_cover", "open_cover_tilt"):
+        await hass.services.async_call(
+            "cover", service, {"entity_id": "cover.kitchen"}, blocking=True
+        )
+
+    assert await _sent_after_settling(writer, minimum_calls=4) == [
+        encode_packet("1737B", 100, 2, Command.UP),
+        encode_packet("1737B", 101, 2, Command.HALT),
+        encode_packet("1737B", 102, 2, Command.DOWN),
+        encode_packet("1737B", 103, 2, Command.UP_INTERMEDIATE),
+    ]
+    store = entry.runtime_data.store
+    assert store.current_increment(1) == 104
+    assert store.channel_gap(1, 2) == 1
+
+
+async def test_send_twice_repeats_each_command_with_the_same_counter(
+    hass: HomeAssistant, hass_storage: dict, mock_stick, short_tx_gap
+) -> None:
+    """With the option on every command frame goes out twice, same increment."""
+    _reader, writer = mock_stick
+    entry = await _setup_entry(hass, hass_storage, subentries=[SEND_TWICE_SUBENTRY])
+
+    for service in (
+        "open_cover",
+        "stop_cover",
+        "close_cover",
+        "open_cover_tilt",
+        "close_cover_tilt",
+    ):
+        await hass.services.async_call(
+            "cover", service, {"entity_id": "cover.kitchen"}, blocking=True
+        )
+
+    frames = [
+        encode_packet("1737B", 100, 2, Command.UP),
+        encode_packet("1737B", 101, 2, Command.HALT),
+        encode_packet("1737B", 102, 2, Command.DOWN),
+        encode_packet("1737B", 103, 2, Command.UP_INTERMEDIATE),
+        encode_packet("1737B", 104, 2, Command.DOWN_INTERMEDIATE),
+    ]
+    assert await _sent_after_settling(writer, minimum_calls=10) == [
+        frame for frame in frames for _ in range(2)
+    ]
+    # The counter and the channel bookkeeping advance once per command
+    store = entry.runtime_data.store
+    assert store.current_increment(1) == 105
+    assert store.channel_gap(1, 2) == 1
+
+
+async def test_send_twice_repeat_follows_after_the_frame_gap(
+    hass: HomeAssistant, hass_storage: dict, mock_stick
+) -> None:
+    """The repeat goes on air one regular frame gap after the first frame."""
+    _reader, writer = mock_stick
+    sent = _record_writes(writer)
+    await _setup_entry(hass, hass_storage, subentries=[SEND_TWICE_SUBENTRY])
+
+    await hass.services.async_call(
+        "cover", "open_cover", {"entity_id": "cover.kitchen"}, blocking=True
+    )
+    await _wait_for_write(writer, minimum_calls=2)
+
+    assert [packet for _, packet in sent] == [
+        encode_packet("1737B", 100, 2, Command.UP)
+    ] * 2
+    assert 0.29 <= sent[1][0] - sent[0][0] < 0.5
+
+
+async def test_send_twice_does_not_repeat_resync_halts(
+    hass: HomeAssistant, hass_storage: dict, mock_stick, no_resync_delay
+) -> None:
+    """A resync ahead of a command keeps its consecutive single HALTs."""
+    _reader, writer = mock_stick
+    entry = await _setup_entry(
+        hass, hass_storage, channels={"2": 40}, subentries=[SEND_TWICE_SUBENTRY]
+    )
+
+    await hass.services.async_call(
+        "cover", "open_cover", {"entity_id": "cover.kitchen"}, blocking=True
+    )
+    assert await _sent_after_settling(writer, minimum_calls=7) == [
+        *(
+            encode_packet("1737B", increment, 2, Command.HALT)
+            for increment in range(100, 105)
+        ),
+        encode_packet("1737B", 105, 2, Command.UP),
+        encode_packet("1737B", 105, 2, Command.UP),
+    ]
+    assert entry.runtime_data.store.current_increment(1) == 106
+
+
+async def test_send_twice_does_not_repeat_resync_service(
+    hass: HomeAssistant, hass_storage: dict, mock_stick, no_resync_delay
+) -> None:
+    """The resync action sends its five HALTs once each."""
+    _reader, writer = mock_stick
+    await _setup_entry(hass, hass_storage, subentries=[SEND_TWICE_SUBENTRY])
+
+    await hass.services.async_call(
+        DOMAIN, "resync", {"entity_id": "cover.kitchen"}, blocking=True
+    )
+    assert await _sent_after_settling(writer, minimum_calls=5) == [
+        encode_packet("1737B", increment, 2, Command.HALT)
+        for increment in range(100, 105)
+    ]
+
+
+async def test_send_twice_does_not_repeat_pairing_frames(
+    hass: HomeAssistant, hass_storage: dict, mock_stick, short_tx_gap
+) -> None:
+    """Pairing and unpairing sequences are sent exactly as without the option."""
+    _reader, writer = mock_stick
+    entry = await _setup_entry(hass, hass_storage, subentries=[SEND_TWICE_SUBENTRY])
+
+    await entry.runtime_data.async_train(1, 2)
+    await hass.services.async_call(
+        DOMAIN, "unpair", {"entity_id": "cover.kitchen"}, blocking=True
+    )
+
+    sequence = [*TRAIN_SEQUENCES[DEFAULT_TRAIN_VARIANT], *REMOVE_SEQUENCE]
+    assert await _sent_after_settling(writer, minimum_calls=len(sequence)) == [
+        encode_packet("1737B", 100 + index, 2, command)
+        for index, command in enumerate(sequence)
+    ]

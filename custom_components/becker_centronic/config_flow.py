@@ -41,6 +41,7 @@ from .const import (
     CONF_INTERMEDIATE_POSITION_UP,
     CONF_LEGACY_DB_PATH,
     CONF_REMOTE_IDS,
+    CONF_SEND_TWICE,
     CONF_TILT_MODE,
     CONF_TILT_TIME_BLIND,
     CONF_TRACK_INTERMEDIATE,
@@ -523,6 +524,7 @@ class CoverSubentryFlow(ConfigSubentryFlow):
                 ),
                 vol.Optional(CONF_REMOTE_IDS): TextSelector(),
                 vol.Optional(CONF_VALUE_TEMPLATE): TemplateSelector(),
+                vol.Required(CONF_SEND_TWICE, default=False): BooleanSelector(),
             }
         )
 
@@ -540,6 +542,7 @@ class CoverSubentryFlow(ConfigSubentryFlow):
                 user_input[CONF_INTERMEDIATE_POSITION_DOWN]
             ),
             CONF_TILT_TIME_BLIND: float(user_input[CONF_TILT_TIME_BLIND]),
+            CONF_SEND_TWICE: user_input[CONF_SEND_TWICE],
         }
         for key in (CONF_TRAVELLING_TIME_UP, CONF_TRAVELLING_TIME_DOWN):
             if user_input.get(key) is not None:

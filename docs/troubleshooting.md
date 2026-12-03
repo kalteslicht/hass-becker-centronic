@@ -39,6 +39,18 @@ the STOPs are out (a few seconds); there is no need to press twice.
 If resync does not help, the pairing itself may be lost - run the pairing
 wizard again (delete the cover, **Add cover**).
 
+## A cover sometimes ignores a command
+
+Some receivers miss a single frame now and then, for example solar-powered
+covers with a low battery in winter, while their handheld remote (which sends
+every press more than once) still works. Turn on **Send each command twice**
+in the cover's settings (Settings > Devices & services > Becker Centronic,
+**Configure cover** (gear icon) on the cover, *Change the cover behavior*).
+Every command is then sent a second time with the same counter about 0.3 s
+after the first; a receiver that heard the first frame ignores the repeat. The
+debug log shows two identical `Sent packet` lines per command. The resync
+STOPs and the pairing sequences are never repeated.
+
 ## Finding the remote ID of a physical remote
 
 1. Enable debug logging (above).

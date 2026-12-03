@@ -367,3 +367,86 @@ async def test_repair_keeps_the_subentry(hass: HomeAssistant) -> None:
     assert updated.title == "Office"
     assert updated.unique_id == "2:1"
     assert updated.data == {**subentry.data, "unit": 2, "channel": 1}
+
+
+def _suggested_values(result) -> dict:
+    return {
+        str(key): key.description["suggested_value"]
+        for key in result["data_schema"].schema
+        if key.description and "suggested_value" in key.description
+    }
+
+
+async def test_send_twice_defaults_to_off(hass: HomeAssistant) -> None:
+    """A new cover sends each command once unless the option is switched on."""
+    entry = await _setup_stick_entry(hass)
+    await _add_cover(hass, entry, "1", "1", "Kitchen")
+    subentry = next(iter(entry.subentries.values()))
+    assert subentry.data["send_twice"] is False
+
+
+async def test_send_twice_stored_when_adding_a_cover(hass: HomeAssistant) -> None:
+    """The settings step stores the option in the cover's subentry."""
+    entry = await _setup_stick_entry(hass)
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, "cover"), context={"source": config_entries.SOURCE_USER}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], COVER_USER_INPUT
+    )
+    assert _schema_defaults(result)["send_twice"] is False
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], {**COVER_SETTINGS_INPUT, "send_twice": True}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    subentry = next(iter(entry.subentries.values()))
+    assert subentry.data["send_twice"] is True
+
+
+async def _reconfigure_settings_form(hass, entry, subentry_id):
+    result = await entry.start_subentry_reconfigure_flow(hass, subentry_id)
+    return await hass.config_entries.subentries.async_configure(
+        result["flow_id"], {"next_step_id": "reconfigure_settings"}
+    )
+
+
+async def test_send_twice_reconfigure_reads_and_stores(hass: HomeAssistant) -> None:
+    """The cover's settings show the stored option and save a change to it."""
+    entry = await _setup_stick_entry(hass)
+    await _add_cover(hass, entry, "1", "1", "Kitchen")
+    subentry_id = next(iter(entry.subentries))
+
+    result = await _reconfigure_settings_form(hass, entry, subentry_id)
+    assert _suggested_values(result)["send_twice"] is False
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], {**COVER_SETTINGS_INPUT, "send_twice": True}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert entry.subentries[subentry_id].data["send_twice"] is True
+
+    result = await _reconfigure_settings_form(hass, entry, subentry_id)
+    assert _suggested_values(result)["send_twice"] is True
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], {**COVER_SETTINGS_INPUT, "send_twice": False}
+    )
+    assert entry.subentries[subentry_id].data["send_twice"] is False
+
+
+async def test_send_twice_reconfigure_cover_without_the_key(
+    hass: HomeAssistant,
+) -> None:
+    """A cover stored before the option existed shows it off and can turn it on."""
+    entry = await _setup_stick_entry(hass)
+    await _add_cover(hass, entry, "1", "1", "Kitchen")
+    subentry = next(iter(entry.subentries.values()))
+    legacy_data = {k: v for k, v in subentry.data.items() if k != "send_twice"}
+    hass.config_entries.async_update_subentry(entry, subentry, data=legacy_data)
+    assert "send_twice" not in entry.subentries[subentry.subentry_id].data
+
+    result = await _reconfigure_settings_form(hass, entry, subentry.subentry_id)
+    assert "send_twice" not in _suggested_values(result)
+    assert _schema_defaults(result)["send_twice"] is False
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], {**COVER_SETTINGS_INPUT, "send_twice": True}
+    )
+    assert entry.subentries[subentry.subentry_id].data["send_twice"] is True

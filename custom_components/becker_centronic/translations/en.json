@@ -95,7 +95,8 @@
             "intermediate_position_down": "Intermediate position down (0-100)",
             "tilt_time_blind": "Blind tilt time",
             "remote_ids": "Remote IDs to track",
-            "value_template": "Position value template"
+            "value_template": "Position value template",
+            "send_twice": "Send each command twice"
           },
           "data_description": {
             "travelling_time_up": "Seconds the cover needs from fully closed to fully open.",
@@ -104,7 +105,8 @@
             "intermediate_position_up": "Position reached by a double-tap UP on the remote (0 = closed, 100 = open).",
             "intermediate_position_down": "Position reached by a double-tap DOWN on the remote.",
             "remote_ids": "Comma separated list like '12345:2'. Find the IDs in the debug log when pressing remote buttons.",
-            "value_template": "Optional template that overrides the position, e.g. from a window sensor."
+            "value_template": "Optional template that overrides the position, e.g. from a window sensor.",
+            "send_twice": "Sends every command a second time shortly after the first, like a held remote button. Turn on for covers whose receiver sometimes misses a command, for example solar-powered covers in winter."
           }
         },
         "reconfigure": {
@@ -126,7 +128,11 @@
             "intermediate_position_down": "Intermediate position down (0-100)",
             "tilt_time_blind": "Blind tilt time",
             "remote_ids": "Remote IDs to track",
-            "value_template": "Position value template"
+            "value_template": "Position value template",
+            "send_twice": "Send each command twice"
+          },
+          "data_description": {
+            "send_twice": "Sends every command a second time shortly after the first, like a held remote button. Turn on for covers whose receiver sometimes misses a command, for example solar-powered covers in winter."
           }
         },
         "repair": {
