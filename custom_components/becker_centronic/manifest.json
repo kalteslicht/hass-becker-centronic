@@ -10,5 +10,5 @@
   "issue_tracker": "https://github.com/petrleocompel/hass-becker-centronic/issues",
   "loggers": ["custom_components.becker_centronic"],
   "requirements": ["pyserial==3.5", "pyserial-asyncio-fast==0.16"],
-  "version": "1.0.0-local.4"
+  "version": "1.0.0-local.5"
 }
