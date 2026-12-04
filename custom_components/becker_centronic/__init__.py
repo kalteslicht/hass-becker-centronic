@@ -21,6 +21,29 @@ PLATFORMS = [Platform.BUTTON, Platform.COVER]
 type BeckerConfigEntry = ConfigEntry[BeckerHub]
 
 
+# Cover setting of 1.0.0-local.3, replaced by the idle resync
+_REMOVED_SEND_TWICE = "send_twice"
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: BeckerConfigEntry) -> bool:
+    """Migrate an entry to the current minor version."""
+    if entry.version > 1:
+        return False
+    if entry.minor_version < 2:
+        # Drop the "send each command twice" setting from every cover
+        for subentry in entry.subentries.values():
+            if _REMOVED_SEND_TWICE in subentry.data:
+                data = {
+                    key: value
+                    for key, value in subentry.data.items()
+                    if key != _REMOVED_SEND_TWICE
+                }
+                hass.config_entries.async_update_subentry(entry, subentry, data=data)
+        hass.config_entries.async_update_entry(entry, minor_version=2)
+        _LOGGER.debug("Migrated entry %s to version 1.2", entry.entry_id)
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: BeckerConfigEntry) -> bool:
     """Set up a Becker Centronic USB stick from a config entry."""
     store = UnitStore(hass, entry.entry_id)

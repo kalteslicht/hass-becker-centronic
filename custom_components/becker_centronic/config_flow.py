@@ -41,7 +41,7 @@ from .const import (
     CONF_INTERMEDIATE_POSITION_UP,
     CONF_LEGACY_DB_PATH,
     CONF_REMOTE_IDS,
-    CONF_SEND_TWICE,
+    CONF_RESYNC_AFTER_IDLE,
     CONF_TILT_MODE,
     CONF_TILT_TIME_BLIND,
     CONF_TRACK_INTERMEDIATE,
@@ -54,6 +54,7 @@ from .const import (
     DEFAULT_INTERMEDIATE_POSITION_DOWN,
     DEFAULT_INTERMEDIATE_POSITION_UP,
     DEFAULT_PORT,
+    DEFAULT_RESYNC_AFTER_IDLE,
     DEFAULT_TILT_TIME_BLIND,
     DOMAIN,
     SUBENTRY_TYPE_COVER,
@@ -144,6 +145,7 @@ class BeckerConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle the config flow for a Centronic USB stick."""
 
     VERSION = 1
+    MINOR_VERSION = 2
 
     def __init__(self) -> None:
         """Initialize the flow."""
@@ -524,7 +526,17 @@ class CoverSubentryFlow(ConfigSubentryFlow):
                 ),
                 vol.Optional(CONF_REMOTE_IDS): TextSelector(),
                 vol.Optional(CONF_VALUE_TEMPLATE): TemplateSelector(),
-                vol.Required(CONF_SEND_TWICE, default=False): BooleanSelector(),
+                vol.Required(
+                    CONF_RESYNC_AFTER_IDLE, default=DEFAULT_RESYNC_AFTER_IDLE
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0,
+                        max=1440,
+                        step=1,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="min",
+                    )
+                ),
             }
         )
 
@@ -542,7 +554,7 @@ class CoverSubentryFlow(ConfigSubentryFlow):
                 user_input[CONF_INTERMEDIATE_POSITION_DOWN]
             ),
             CONF_TILT_TIME_BLIND: float(user_input[CONF_TILT_TIME_BLIND]),
-            CONF_SEND_TWICE: user_input[CONF_SEND_TWICE],
+            CONF_RESYNC_AFTER_IDLE: int(user_input[CONF_RESYNC_AFTER_IDLE]),
         }
         for key in (CONF_TRAVELLING_TIME_UP, CONF_TRAVELLING_TIME_DOWN):
             if user_input.get(key) is not None:

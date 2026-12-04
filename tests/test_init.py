@@ -31,6 +31,7 @@ COVER_SUBENTRY = ConfigSubentryData(
         "tilt_time_blind": 0.3,
         "travelling_time_up": 20.0,
         "travelling_time_down": 20.0,
+        "resync_after_idle": 0,
     },
     subentry_id="coversub1",
     subentry_type="cover",
@@ -54,8 +55,10 @@ def mock_stick():
         yield reader, writer
 
 
-async def _wait_for_write(writer, minimum_calls: int = 1) -> None:
-    for _ in range(50):
+async def _wait_for_write(
+    writer, minimum_calls: int = 1, attempts: int = 50
+) -> None:
+    for _ in range(attempts):
         if writer.write.call_count >= minimum_calls:
             return
         await asyncio.sleep(0.05)
@@ -323,10 +326,14 @@ async def test_resync_button_follows_connection(
     assert hass.states.get("button.kitchen_resync").state != "unavailable"
 
 
-# ------------------------------------------------------- send each command twice
+# ------------------------------------------------------------- idle resync
 
-SEND_TWICE_SUBENTRY = ConfigSubentryData(
-    data={**COVER_SUBENTRY["data"], "send_twice": True},
+IDLE_SUBENTRY = ConfigSubentryData(
+    data={
+        key: value
+        for key, value in COVER_SUBENTRY["data"].items()
+        if key != "resync_after_idle"
+    },
     subentry_id="coversub1",
     subentry_type="cover",
     title="Kitchen",
@@ -334,11 +341,22 @@ SEND_TWICE_SUBENTRY = ConfigSubentryData(
 )
 
 
-@pytest.fixture
-def short_tx_gap():
-    """Shorten the gap between frames to keep the tests fast."""
-    with patch("custom_components.becker_centronic.hub.TX_GAP", 0.05):
-        yield
+def _cover(channel: int, title: str, **settings) -> ConfigSubentryData:
+    return ConfigSubentryData(
+        data={
+            **{
+                key: value
+                for key, value in COVER_SUBENTRY["data"].items()
+                if key != "resync_after_idle"
+            },
+            "channel": channel,
+            **settings,
+        },
+        subentry_id=f"cover{channel}",
+        subentry_type="cover",
+        title=title,
+        unique_id=f"1:{channel}",
+    )
 
 
 async def _sent_after_settling(writer, minimum_calls: int) -> list[bytes]:
@@ -348,141 +366,183 @@ async def _sent_after_settling(writer, minimum_calls: int) -> list[bytes]:
     return [call.args[0] for call in writer.write.call_args_list]
 
 
-@pytest.mark.parametrize(
-    "subentry",
-    [
-        COVER_SUBENTRY,
-        ConfigSubentryData(
-            data={**COVER_SUBENTRY["data"], "send_twice": False},
-            subentry_id="coversub1",
-            subentry_type="cover",
-            title="Kitchen",
-            unique_id="1:2",
-        ),
-    ],
-    ids=["without_key", "off"],
-)
-async def test_send_twice_off_sends_each_command_once(
-    hass: HomeAssistant, hass_storage: dict, mock_stick, short_tx_gap, subentry
-) -> None:
-    """Covers without the option (or with it off) send every command once."""
-    _reader, writer = mock_stick
-    entry = await _setup_entry(hass, hass_storage, subentries=[subentry])
-
-    for service in ("open_cover", "stop_cover", "close_cover", "open_cover_tilt"):
-        await hass.services.async_call(
-            "cover", service, {"entity_id": "cover.kitchen"}, blocking=True
-        )
-
-    assert await _sent_after_settling(writer, minimum_calls=4) == [
-        encode_packet("1737B", 100, 2, Command.UP),
-        encode_packet("1737B", 101, 2, Command.HALT),
-        encode_packet("1737B", 102, 2, Command.DOWN),
-        encode_packet("1737B", 103, 2, Command.UP_INTERMEDIATE),
+def _halts(channel: int, first: int) -> list[bytes]:
+    return [
+        encode_packet("1737B", increment, channel, Command.HALT)
+        for increment in range(first, first + 5)
     ]
-    store = entry.runtime_data.store
-    assert store.current_increment(1) == 104
-    assert store.channel_gap(1, 2) == 1
 
 
-async def test_send_twice_repeats_each_command_with_the_same_counter(
-    hass: HomeAssistant, hass_storage: dict, mock_stick, short_tx_gap
-) -> None:
-    """With the option on every command frame goes out twice, same increment."""
-    _reader, writer = mock_stick
-    entry = await _setup_entry(hass, hass_storage, subentries=[SEND_TWICE_SUBENTRY])
-
-    for service in (
-        "open_cover",
-        "stop_cover",
-        "close_cover",
-        "open_cover_tilt",
-        "close_cover_tilt",
+@pytest.fixture
+def fast_air():
+    """Shorten frame gaps and resync spacing to keep the tests fast."""
+    with (
+        patch("custom_components.becker_centronic.hub.TX_GAP", 0.05),
+        patch("custom_components.becker_centronic.hub.randrange", return_value=1),
     ):
-        await hass.services.async_call(
-            "cover", service, {"entity_id": "cover.kitchen"}, blocking=True
-        )
-
-    frames = [
-        encode_packet("1737B", 100, 2, Command.UP),
-        encode_packet("1737B", 101, 2, Command.HALT),
-        encode_packet("1737B", 102, 2, Command.DOWN),
-        encode_packet("1737B", 103, 2, Command.UP_INTERMEDIATE),
-        encode_packet("1737B", 104, 2, Command.DOWN_INTERMEDIATE),
-    ]
-    assert await _sent_after_settling(writer, minimum_calls=10) == [
-        frame for frame in frames for _ in range(2)
-    ]
-    # The counter and the channel bookkeeping advance once per command
-    store = entry.runtime_data.store
-    assert store.current_increment(1) == 105
-    assert store.channel_gap(1, 2) == 1
+        yield
 
 
-async def test_send_twice_repeat_follows_after_the_frame_gap(
-    hass: HomeAssistant, hass_storage: dict, mock_stick
+async def test_first_command_after_start_resyncs_by_default(
+    hass: HomeAssistant, hass_storage: dict, mock_stick, fast_air
 ) -> None:
-    """The repeat goes on air one regular frame gap after the first frame."""
+    """A cover without the setting resyncs before its first command."""
     _reader, writer = mock_stick
-    sent = _record_writes(writer)
-    await _setup_entry(hass, hass_storage, subentries=[SEND_TWICE_SUBENTRY])
+    entry = await _setup_entry(hass, hass_storage, subentries=[IDLE_SUBENTRY])
 
     await hass.services.async_call(
         "cover", "open_cover", {"entity_id": "cover.kitchen"}, blocking=True
     )
-    await _wait_for_write(writer, minimum_calls=2)
+    # A command within the idle time is sent as it is
+    await hass.services.async_call(
+        "cover", "stop_cover", {"entity_id": "cover.kitchen"}, blocking=True
+    )
 
-    assert [packet for _, packet in sent] == [
-        encode_packet("1737B", 100, 2, Command.UP)
-    ] * 2
-    assert 0.29 <= sent[1][0] - sent[0][0] < 0.5
+    assert await _sent_after_settling(writer, minimum_calls=7) == [
+        *_halts(2, 100),
+        encode_packet("1737B", 105, 2, Command.UP),
+        encode_packet("1737B", 106, 2, Command.HALT),
+    ]
+    store = entry.runtime_data.store
+    assert store.current_increment(1) == 107
+    assert store.channel_gap(1, 2) == 1
 
 
-async def test_send_twice_does_not_repeat_resync_halts(
-    hass: HomeAssistant, hass_storage: dict, mock_stick, no_resync_delay
+async def test_command_after_idle_time_resyncs_again(
+    hass: HomeAssistant, hass_storage: dict, mock_stick, fast_air
 ) -> None:
-    """A resync ahead of a command keeps its consecutive single HALTs."""
+    """After the idle time the next command is preceded by a resync again."""
     _reader, writer = mock_stick
     entry = await _setup_entry(
-        hass, hass_storage, channels={"2": 40}, subentries=[SEND_TWICE_SUBENTRY]
+        hass, hass_storage, subentries=[_cover(2, "Kitchen", resync_after_idle=5)]
     )
+    hub = entry.runtime_data
+
+    await hass.services.async_call(
+        "cover", "close_cover", {"entity_id": "cover.kitchen"}, blocking=True
+    )
+    await _wait_for_write(writer, minimum_calls=6)
+    # Four minutes later: still within the idle time
+    hub._last_command[(1, 2)] -= 240
+    await hass.services.async_call(
+        "cover", "open_cover", {"entity_id": "cover.kitchen"}, blocking=True
+    )
+    await _wait_for_write(writer, minimum_calls=7)
+    # Six minutes later: idle
+    hub._last_command[(1, 2)] -= 360
+    await hass.services.async_call(
+        "cover", "close_cover", {"entity_id": "cover.kitchen"}, blocking=True
+    )
+
+    assert await _sent_after_settling(writer, minimum_calls=13) == [
+        *_halts(2, 100),
+        encode_packet("1737B", 105, 2, Command.DOWN),
+        encode_packet("1737B", 106, 2, Command.UP),
+        *_halts(2, 107),
+        encode_packet("1737B", 112, 2, Command.DOWN),
+    ]
+
+
+async def test_idle_resync_off_sends_plain_commands(
+    hass: HomeAssistant, hass_storage: dict, mock_stick, fast_air
+) -> None:
+    """With the setting at 0 only the counter guard resyncs, as before."""
+    _reader, writer = mock_stick
+    await _setup_entry(hass, hass_storage)
 
     await hass.services.async_call(
         "cover", "open_cover", {"entity_id": "cover.kitchen"}, blocking=True
     )
-    assert await _sent_after_settling(writer, minimum_calls=7) == [
-        *(
-            encode_packet("1737B", increment, 2, Command.HALT)
-            for increment in range(100, 105)
-        ),
-        encode_packet("1737B", 105, 2, Command.UP),
-        encode_packet("1737B", 105, 2, Command.UP),
-    ]
-    assert entry.runtime_data.store.current_increment(1) == 106
-
-
-async def test_send_twice_does_not_repeat_resync_service(
-    hass: HomeAssistant, hass_storage: dict, mock_stick, no_resync_delay
-) -> None:
-    """The resync action sends its five HALTs once each."""
-    _reader, writer = mock_stick
-    await _setup_entry(hass, hass_storage, subentries=[SEND_TWICE_SUBENTRY])
-
-    await hass.services.async_call(
-        DOMAIN, "resync", {"entity_id": "cover.kitchen"}, blocking=True
-    )
-    assert await _sent_after_settling(writer, minimum_calls=5) == [
-        encode_packet("1737B", increment, 2, Command.HALT)
-        for increment in range(100, 105)
+    assert await _sent_after_settling(writer, minimum_calls=1) == [
+        encode_packet("1737B", 100, 2, Command.UP)
     ]
 
 
-async def test_send_twice_does_not_repeat_pairing_frames(
-    hass: HomeAssistant, hass_storage: dict, mock_stick, short_tx_gap
+async def test_covers_commanded_together_resync_side_by_side(
+    hass: HomeAssistant, hass_storage: dict, mock_stick, fast_air
 ) -> None:
-    """Pairing and unpairing sequences are sent exactly as without the option."""
+    """Idle covers commanded together get interleaved resyncs.
+
+    Waves of up to three covers: each cover keeps consecutive counters for
+    its five HALTs and its command, and a cover that was used recently goes
+    first without a resync.
+    """
     _reader, writer = mock_stick
-    entry = await _setup_entry(hass, hass_storage, subentries=[SEND_TWICE_SUBENTRY])
+    sent = _record_writes(writer)
+    covers = [
+        _cover(1, "East"),
+        _cover(4, "Mara"),
+        _cover(3, "Bath"),
+        _cover(2, "West"),
+        _cover(5, "Hall", resync_after_idle=0),
+    ]
+    channels = {"1": 99, "2": 99, "3": 99, "4": 99, "5": 99}
+    entry = await _setup_entry(hass, hass_storage, channels=channels, subentries=covers)
+
+    with (
+        patch("custom_components.becker_centronic.hub.TX_GAP", 0.3),
+        # 0.5 s between a lone cover's calls, the wave of three needs 0.9 s
+        patch("custom_components.becker_centronic.hub.randrange", return_value=5),
+    ):
+        await asyncio.gather(
+            *(
+                hass.services.async_call(
+                    "cover",
+                    "open_cover",
+                    {"entity_id": f"cover.{name}"},
+                    blocking=True,
+                )
+                for name in ("east", "mara", "bath", "west", "hall")
+            )
+        )
+        await _wait_for_write(writer, minimum_calls=25, attempts=300)
+
+    def frame(increment: int, channel: int, command: Command) -> bytes:
+        return encode_packet("1737B", increment, channel, command)
+
+    # Hall needs no resync and goes first; then East, Mara and Bath side by
+    # side with counter blocks 101-106, 107-112, 113-118; then West alone
+    wave = []
+    for round_index in range(5):
+        wave += [
+            frame(101 + round_index, 1, Command.HALT),
+            frame(107 + round_index, 4, Command.HALT),
+            frame(113 + round_index, 3, Command.HALT),
+        ]
+    assert [packet for _, packet in sent] == [
+        frame(100, 5, Command.UP),
+        *wave,
+        frame(106, 1, Command.UP),
+        frame(112, 4, Command.UP),
+        frame(118, 3, Command.UP),
+        *(frame(increment, 2, Command.HALT) for increment in range(119, 124)),
+        frame(124, 2, Command.UP),
+    ]
+    store = entry.runtime_data.store
+    assert store.current_increment(1) == 125
+    for channel in (1, 2, 3, 4, 5):
+        assert store.channel_gap(1, channel) <= 25
+
+    # Each cover's own frames are 0.9 s apart in the wave of three (0.3 s per
+    # frame on air), and 0.5 s or more when resyncing alone
+    times: dict[int, list[float]] = {}
+    for time, packet in sent:
+        times.setdefault(int(packet[-9:-7], 16), []).append(time)
+    for channel in (1, 3, 4):
+        spacing = [b - a for a, b in zip(times[channel], times[channel][1:])]
+        assert all(0.85 <= gap <= 1.0 for gap in spacing), (channel, spacing)
+    spacing = [b - a for a, b in zip(times[2], times[2][1:])]
+    assert all(0.49 <= gap <= 0.6 for gap in spacing), spacing
+    # The first wave's covers have their command about 5 s after its first call
+    assert times[3][-1] - times[1][0] < 5.3
+
+
+async def test_pairing_ignores_idle_resync(
+    hass: HomeAssistant, hass_storage: dict, mock_stick, fast_air
+) -> None:
+    """Pairing and unpairing are never preceded by a resync."""
+    _reader, writer = mock_stick
+    entry = await _setup_entry(hass, hass_storage, subentries=[IDLE_SUBENTRY])
 
     await entry.runtime_data.async_train(1, 2)
     await hass.services.async_call(
@@ -494,3 +554,71 @@ async def test_send_twice_does_not_repeat_pairing_frames(
         encode_packet("1737B", 100 + index, 2, command)
         for index, command in enumerate(sequence)
     ]
+
+
+async def test_resync_delay_is_reported(
+    hass: HomeAssistant, hass_storage: dict, mock_stick
+) -> None:
+    """The hub reports when a command goes on air, so stops can be timed."""
+    entry = await _setup_entry(hass, hass_storage)
+    hub = entry.runtime_data
+    with patch("custom_components.becker_centronic.hub.randrange", return_value=7):
+        assert await hub.async_move_up(1, 2, resync_after_idle=600) == pytest.approx(
+            6 * 0.7
+        )
+        assert await hub.async_move_down(1, 2, resync_after_idle=600) == 0.0
+
+
+async def test_partial_position_stop_waits_for_the_resync(
+    hass: HomeAssistant, hass_storage: dict, mock_stick
+) -> None:
+    """A stop after a partial move is timed from when the move goes on air."""
+    entry = await _setup_entry(hass, hass_storage, subentries=[IDLE_SUBENTRY])
+    hub = entry.runtime_data
+    with (
+        patch.object(hub, "async_move_up", AsyncMock(return_value=4.0)),
+        patch.object(hub, "async_move_down", AsyncMock(return_value=4.0)),
+        patch(
+            "custom_components.becker_centronic.cover.async_call_later"
+        ) as call_later,
+    ):
+        await hass.services.async_call(
+            "cover",
+            "set_cover_position",
+            {"entity_id": "cover.kitchen", "position": 50},
+            blocking=True,
+        )
+    delays = [call.args[1] for call in call_later.call_args_list]
+    # 20 s from open to closed, half way is 10 s, plus 4 s until on air
+    assert 14.0 in delays
+
+
+async def test_migration_drops_send_twice(
+    hass: HomeAssistant, hass_storage: dict, mock_stick
+) -> None:
+    """Covers stored by 1.0.0-local.3 lose the removed setting on update."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=SOCKET_DATA,
+        title="Stick",
+        entry_id="test_stick",
+        unique_id="pi.local:5000",
+        version=1,
+        minor_version=1,
+        subentries_data=[
+            ConfigSubentryData(
+                data={**IDLE_SUBENTRY["data"], "send_twice": True},
+                subentry_id="coversub1",
+                subentry_type="cover",
+                title="Kitchen",
+                unique_id="1:2",
+            )
+        ],
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.minor_version == 2
+    assert entry.subentries["coversub1"].data == IDLE_SUBENTRY["data"]
+    assert hass.states.get("cover.kitchen") is not None

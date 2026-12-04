@@ -41,15 +41,23 @@ wizard again (delete the cover, **Add cover**).
 
 ## A cover sometimes ignores a command
 
-Some receivers miss a single frame now and then, for example solar-powered
-covers with a low battery in winter, while their handheld remote (which sends
-every press more than once) still works. Turn on **Send each command twice**
-in the cover's settings (Settings > Devices & services > Becker Centronic,
-**Configure cover** (gear icon) on the cover, *Change the cover behavior*).
-Every command is then sent a second time with the same counter about 0.3 s
-after the first; a receiver that heard the first frame ignores the repeat. The
-debug log shows two identical `Sent packet` lines per command. The resync
-STOPs and the pairing sequences are never repeated.
+Receivers on a low battery, for example solar-powered covers in winter, may
+stop taking single commands after a quiet period while their handheld remote
+still works; they react again after a **Resync**. The integration therefore
+sends the Resync by itself before a command when the cover has had no command
+for a while: **Resync after idle** in the cover's settings (Settings > Devices
+& services > Becker Centronic, **Configure cover** (gear icon) on the cover,
+*Change the cover behavior*), 10 minutes by default, 0 turns it off. A cover
+commanded within that time gets the plain command.
+
+The Resync costs about 4 seconds. When several covers are commanded together,
+for example by a scene or a HomeKit automation, their Resyncs run side by
+side, up to three covers at a time: each cover's STOPs stay 0.5-0.9 s apart
+and use consecutive counters, with the other covers' STOPs in between. Three
+covers start after about 5 seconds, a fourth after about 9. The log shows an
+INFO line `Unit 1 channel 3: no command for 12 min, resyncing the receiver`
+(or `no command since start` after a restart), and with debug logging five
+STOP `Sent packet` lines per cover before its command.
 
 ## Finding the remote ID of a physical remote
 

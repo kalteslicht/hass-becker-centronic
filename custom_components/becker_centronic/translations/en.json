@@ -96,7 +96,7 @@
             "tilt_time_blind": "Blind tilt time",
             "remote_ids": "Remote IDs to track",
             "value_template": "Position value template",
-            "send_twice": "Send each command twice"
+            "resync_after_idle": "Resync after idle"
           },
           "data_description": {
             "travelling_time_up": "Seconds the cover needs from fully closed to fully open.",
@@ -106,7 +106,7 @@
             "intermediate_position_down": "Position reached by a double-tap DOWN on the remote.",
             "remote_ids": "Comma separated list like '12345:2'. Find the IDs in the debug log when pressing remote buttons.",
             "value_template": "Optional template that overrides the position, e.g. from a window sensor.",
-            "send_twice": "Sends every command a second time shortly after the first, like a held remote button. Turn on for covers whose receiver sometimes misses a command, for example solar-powered covers in winter."
+            "resync_after_idle": "Minutes without a command after which the next command first sends the Resync (five STOPs, about 4 seconds), because receivers on low battery may ignore a single command after a quiet period. Covers commanded together resync side by side. 0 turns this off."
           }
         },
         "reconfigure": {
@@ -129,10 +129,10 @@
             "tilt_time_blind": "Blind tilt time",
             "remote_ids": "Remote IDs to track",
             "value_template": "Position value template",
-            "send_twice": "Send each command twice"
+            "resync_after_idle": "Resync after idle"
           },
           "data_description": {
-            "send_twice": "Sends every command a second time shortly after the first, like a held remote button. Turn on for covers whose receiver sometimes misses a command, for example solar-powered covers in winter."
+            "resync_after_idle": "Minutes without a command after which the next command first sends the Resync (five STOPs, about 4 seconds), because receivers on low battery may ignore a single command after a quiet period. Covers commanded together resync side by side. 0 turns this off."
           }
         },
         "repair": {

@@ -36,7 +36,7 @@ from .const import (
     CONF_INTERMEDIATE_POSITION_DOWN,
     CONF_INTERMEDIATE_POSITION_UP,
     CONF_REMOTE_IDS,
-    CONF_SEND_TWICE,
+    CONF_RESYNC_AFTER_IDLE,
     CONF_TILT_MODE,
     CONF_TILT_TIME_BLIND,
     CONF_TRACK_INTERMEDIATE,
@@ -46,6 +46,7 @@ from .const import (
     CONF_VALUE_TEMPLATE,
     DEFAULT_INTERMEDIATE_POSITION_DOWN,
     DEFAULT_INTERMEDIATE_POSITION_UP,
+    DEFAULT_RESYNC_AFTER_IDLE,
     DEFAULT_TILT_TIME_BLIND,
     DOMAIN,
     MANUFACTURER,
@@ -143,8 +144,10 @@ class BeckerCover(CoverEntity, RestoreEntity):
             CONF_TILT_TIME_BLIND, DEFAULT_TILT_TIME_BLIND
         )
         self._tilt_timeout = time.time()
-        # Repeat every command frame for receivers that sometimes miss one
-        self._repeat: bool = config.get(CONF_SEND_TWICE, False)
+        # Resync before a command after this many seconds without one
+        self._resync_after_idle: float = 60 * config.get(
+            CONF_RESYNC_AFTER_IDLE, DEFAULT_RESYNC_AFTER_IDLE
+        )
 
         # Supported features
         features = (
@@ -263,39 +266,39 @@ class BeckerCover(CoverEntity, RestoreEntity):
 
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover."""
-        self._travel_to_position(OPEN_POSITION)
-        await self._hub.async_move_up(self._unit, self._channel, repeat=self._repeat)
+        await self._async_open()
 
     async def async_close_cover(self, **kwargs: Any) -> None:
         """Close the cover."""
-        self._travel_to_position(CLOSED_POSITION)
-        await self._hub.async_move_down(self._unit, self._channel, repeat=self._repeat)
+        await self._async_close()
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
         """Stop the cover."""
         self._travel_stop()
-        await self._hub.async_halt(self._unit, self._channel, repeat=self._repeat)
+        await self._hub.async_halt(
+            self._unit, self._channel, resync_after_idle=self._resync_after_idle
+        )
 
     async def async_open_cover_tilt(self, **kwargs: Any) -> None:
         """Open tilt: intermediate up position or short blind move."""
         if self._tilt_mode == TILT_MODE_BLIND:
-            await self.async_open_cover()
-            self._schedule_stop_travel(self._tilt_time_blind)
+            delay = await self._async_open()
+            self._schedule_stop_travel(self._tilt_time_blind + delay)
         elif self._tilt_mode == TILT_MODE_INTERMEDIATE:
             self._travel_to_position(self._intermediate_pos_up)
             await self._hub.async_move_up_intermediate(
-                self._unit, self._channel, repeat=self._repeat
+                self._unit, self._channel, resync_after_idle=self._resync_after_idle
             )
 
     async def async_close_cover_tilt(self, **kwargs: Any) -> None:
         """Close tilt: intermediate down position or short blind move."""
         if self._tilt_mode == TILT_MODE_BLIND:
-            await self.async_close_cover()
-            self._schedule_stop_travel(self._tilt_time_blind)
+            delay = await self._async_close()
+            self._schedule_stop_travel(self._tilt_time_blind + delay)
         elif self._tilt_mode == TILT_MODE_INTERMEDIATE:
             self._travel_to_position(self._intermediate_pos_down)
             await self._hub.async_move_down_intermediate(
-                self._unit, self._channel, repeat=self._repeat
+                self._unit, self._channel, resync_after_idle=self._resync_after_idle
             )
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
@@ -304,16 +307,32 @@ class BeckerCover(CoverEntity, RestoreEntity):
             return
         position = kwargs[ATTR_POSITION]
         travel_time = self._travel_to_position(position)
+        delay = 0.0
         if self._tc.is_closing():
-            await self._hub.async_move_down(
-                self._unit, self._channel, repeat=self._repeat
+            delay = await self._hub.async_move_down(
+                self._unit, self._channel, resync_after_idle=self._resync_after_idle
             )
         elif self._tc.is_opening():
-            await self._hub.async_move_up(
-                self._unit, self._channel, repeat=self._repeat
+            delay = await self._hub.async_move_up(
+                self._unit, self._channel, resync_after_idle=self._resync_after_idle
             )
         if CLOSED_POSITION < position < OPEN_POSITION:
-            self._schedule_stop_travel(travel_time)
+            # The stop is timed from when the move command goes on air
+            self._schedule_stop_travel(travel_time + delay)
+
+    async def _async_open(self) -> float:
+        """Send UP, return the delay until it goes on air."""
+        self._travel_to_position(OPEN_POSITION)
+        return await self._hub.async_move_up(
+            self._unit, self._channel, resync_after_idle=self._resync_after_idle
+        )
+
+    async def _async_close(self) -> float:
+        """Send DOWN, return the delay until it goes on air."""
+        self._travel_to_position(CLOSED_POSITION)
+        return await self._hub.async_move_down(
+            self._unit, self._channel, resync_after_idle=self._resync_after_idle
+        )
 
     # Maintenance actions (entity services)
 
@@ -392,7 +411,9 @@ class BeckerCover(CoverEntity, RestoreEntity):
     async def _async_stop_travel_later(self, _now: Any) -> None:
         self._callbacks.pop("travel_stop", None)
         self._travel_stop()
-        await self._hub.async_halt(self._unit, self._channel, repeat=self._repeat)
+        await self._hub.async_halt(
+            self._unit, self._channel, resync_after_idle=self._resync_after_idle
+        )
 
     @callback
     def _async_connection_changed(self, _connected: bool) -> None:

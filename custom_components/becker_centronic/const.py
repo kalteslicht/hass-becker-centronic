@@ -14,7 +14,7 @@ CONNECTION_SOCKET = "socket"
 CONF_DEVICE_PATH = "device_path"
 CONF_LEGACY_DB_PATH = "legacy_db_path"
 
-# Cover subentry data
+# Cover subentry data (config entry minor version 2 dropped "send_twice")
 SUBENTRY_TYPE_COVER = "cover"
 CONF_UNIT = "unit"
 CONF_CHANNEL = "channel"
@@ -31,13 +31,15 @@ CONF_INTERMEDIATE_POSITION_DOWN = "intermediate_position_down"
 CONF_TRACK_INTERMEDIATE = "track_intermediate"
 CONF_REMOTE_IDS = "remote_ids"
 CONF_VALUE_TEMPLATE = "value_template"
-CONF_SEND_TWICE = "send_twice"
+CONF_RESYNC_AFTER_IDLE = "resync_after_idle"
 
 # Defaults
 DEFAULT_PORT = 5000
 DEFAULT_INTERMEDIATE_POSITION_UP = 25
 DEFAULT_INTERMEDIATE_POSITION_DOWN = 75
 DEFAULT_TILT_TIME_BLIND = 0.3
+# Minutes without a command after which a cover is resynced first (0 = never)
+DEFAULT_RESYNC_AFTER_IDLE = 10
 
 OPEN_POSITION = 100
 CLOSED_POSITION = 0

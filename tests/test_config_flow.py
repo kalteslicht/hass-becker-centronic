@@ -377,16 +377,21 @@ def _suggested_values(result) -> dict:
     }
 
 
-async def test_send_twice_defaults_to_off(hass: HomeAssistant) -> None:
-    """A new cover sends each command once unless the option is switched on."""
+async def test_resync_after_idle_defaults_to_ten_minutes(
+    hass: HomeAssistant,
+) -> None:
+    """A new cover resyncs after 10 minutes without a command unless changed."""
     entry = await _setup_stick_entry(hass)
     await _add_cover(hass, entry, "1", "1", "Kitchen")
     subentry = next(iter(entry.subentries.values()))
-    assert subentry.data["send_twice"] is False
+    assert subentry.data["resync_after_idle"] == 10
+    assert "send_twice" not in subentry.data
 
 
-async def test_send_twice_stored_when_adding_a_cover(hass: HomeAssistant) -> None:
-    """The settings step stores the option in the cover's subentry."""
+async def test_resync_after_idle_stored_when_adding_a_cover(
+    hass: HomeAssistant,
+) -> None:
+    """The settings step stores the idle time in the cover's subentry."""
     entry = await _setup_stick_entry(hass)
     result = await hass.config_entries.subentries.async_init(
         (entry.entry_id, "cover"), context={"source": config_entries.SOURCE_USER}
@@ -394,13 +399,13 @@ async def test_send_twice_stored_when_adding_a_cover(hass: HomeAssistant) -> Non
     result = await hass.config_entries.subentries.async_configure(
         result["flow_id"], COVER_USER_INPUT
     )
-    assert _schema_defaults(result)["send_twice"] is False
+    assert _schema_defaults(result)["resync_after_idle"] == 10
     result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {**COVER_SETTINGS_INPUT, "send_twice": True}
+        result["flow_id"], {**COVER_SETTINGS_INPUT, "resync_after_idle": 0.0}
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     subentry = next(iter(entry.subentries.values()))
-    assert subentry.data["send_twice"] is True
+    assert subentry.data["resync_after_idle"] == 0
 
 
 async def _reconfigure_settings_form(hass, entry, subentry_id):
@@ -410,43 +415,42 @@ async def _reconfigure_settings_form(hass, entry, subentry_id):
     )
 
 
-async def test_send_twice_reconfigure_reads_and_stores(hass: HomeAssistant) -> None:
-    """The cover's settings show the stored option and save a change to it."""
+async def test_resync_after_idle_reconfigure_reads_and_stores(
+    hass: HomeAssistant,
+) -> None:
+    """The cover's settings show the stored idle time and save a change."""
     entry = await _setup_stick_entry(hass)
     await _add_cover(hass, entry, "1", "1", "Kitchen")
     subentry_id = next(iter(entry.subentries))
 
     result = await _reconfigure_settings_form(hass, entry, subentry_id)
-    assert _suggested_values(result)["send_twice"] is False
+    assert _suggested_values(result)["resync_after_idle"] == 10
     result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {**COVER_SETTINGS_INPUT, "send_twice": True}
+        result["flow_id"], {**COVER_SETTINGS_INPUT, "resync_after_idle": 30}
     )
     assert result["type"] is FlowResultType.ABORT
-    assert entry.subentries[subentry_id].data["send_twice"] is True
+    assert entry.subentries[subentry_id].data["resync_after_idle"] == 30
 
     result = await _reconfigure_settings_form(hass, entry, subentry_id)
-    assert _suggested_values(result)["send_twice"] is True
-    result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {**COVER_SETTINGS_INPUT, "send_twice": False}
-    )
-    assert entry.subentries[subentry_id].data["send_twice"] is False
+    assert _suggested_values(result)["resync_after_idle"] == 30
 
 
-async def test_send_twice_reconfigure_cover_without_the_key(
+async def test_resync_after_idle_reconfigure_cover_without_the_key(
     hass: HomeAssistant,
 ) -> None:
-    """A cover stored before the option existed shows it off and can turn it on."""
+    """A cover stored before the setting existed shows and keeps the default."""
     entry = await _setup_stick_entry(hass)
     await _add_cover(hass, entry, "1", "1", "Kitchen")
     subentry = next(iter(entry.subentries.values()))
-    legacy_data = {k: v for k, v in subentry.data.items() if k != "send_twice"}
+    legacy_data = {
+        k: v for k, v in subentry.data.items() if k != "resync_after_idle"
+    }
     hass.config_entries.async_update_subentry(entry, subentry, data=legacy_data)
-    assert "send_twice" not in entry.subentries[subentry.subentry_id].data
 
     result = await _reconfigure_settings_form(hass, entry, subentry.subentry_id)
-    assert "send_twice" not in _suggested_values(result)
-    assert _schema_defaults(result)["send_twice"] is False
+    assert "resync_after_idle" not in _suggested_values(result)
+    assert _schema_defaults(result)["resync_after_idle"] == 10
     result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {**COVER_SETTINGS_INPUT, "send_twice": True}
+        result["flow_id"], COVER_SETTINGS_INPUT
     )
-    assert entry.subentries[subentry.subentry_id].data["send_twice"] is True
+    assert entry.subentries[subentry.subentry_id].data["resync_after_idle"] == 10
