@@ -106,7 +106,7 @@
             "intermediate_position_down": "Position reached by a double-tap DOWN on the remote.",
             "remote_ids": "Comma separated list like '12345:2'. Find the IDs in the debug log when pressing remote buttons.",
             "value_template": "Optional template that overrides the position, e.g. from a window sensor.",
-            "resync_after_idle": "Minutes without a command after which the next command first sends the Resync (five STOPs, about 4 seconds), because receivers on low battery may ignore a single command after a quiet period. Covers commanded together resync side by side. 0 turns this off."
+            "resync_after_idle": "Minutes without a command after which the next command first sends the Resync (five STOPs, about 4 seconds), because receivers on low battery may ignore a single command after a quiet period. Covers commanded together resync one after another. 0 turns this off."
           }
         },
         "reconfigure": {
@@ -132,7 +132,7 @@
             "resync_after_idle": "Resync after idle"
           },
           "data_description": {
-            "resync_after_idle": "Minutes without a command after which the next command first sends the Resync (five STOPs, about 4 seconds), because receivers on low battery may ignore a single command after a quiet period. Covers commanded together resync side by side. 0 turns this off."
+            "resync_after_idle": "Minutes without a command after which the next command first sends the Resync (five STOPs, about 4 seconds), because receivers on low battery may ignore a single command after a quiet period. Covers commanded together resync one after another. 0 turns this off."
           }
         },
         "repair": {

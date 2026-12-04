@@ -56,7 +56,7 @@ def mock_stick():
 
 
 async def _wait_for_write(
-    writer, minimum_calls: int = 1, attempts: int = 50
+    writer, minimum_calls: int = 1, attempts: int = 120
 ) -> None:
     for _ in range(attempts):
         if writer.write.call_count >= minimum_calls:
@@ -458,17 +458,15 @@ async def test_idle_resync_off_sends_plain_commands(
     ]
 
 
-async def test_covers_commanded_together_resync_side_by_side(
+async def test_covers_commanded_together_resync_one_after_another(
     hass: HomeAssistant, hass_storage: dict, mock_stick, fast_air
 ) -> None:
-    """Idle covers commanded together get interleaved resyncs.
+    """Idle covers commanded together are resynced one after another.
 
-    Waves of up to three covers: each cover keeps consecutive counters for
-    its five HALTs and its command, and a cover that was used recently goes
-    first without a resync.
+    Each cover's five HALTs and its command go out back to back with
+    consecutive counters; no frame of another cover lands in between.
     """
     _reader, writer = mock_stick
-    sent = _record_writes(writer)
     covers = [
         _cover(1, "East"),
         _cover(4, "Mara"),
@@ -479,62 +477,48 @@ async def test_covers_commanded_together_resync_side_by_side(
     channels = {"1": 99, "2": 99, "3": 99, "4": 99, "5": 99}
     entry = await _setup_entry(hass, hass_storage, channels=channels, subentries=covers)
 
-    with (
-        patch("custom_components.becker_centronic.hub.TX_GAP", 0.3),
-        # 0.5 s between a lone cover's calls, the wave of three needs 0.9 s
-        patch("custom_components.becker_centronic.hub.randrange", return_value=5),
-    ):
-        await asyncio.gather(
-            *(
-                hass.services.async_call(
-                    "cover",
-                    "open_cover",
-                    {"entity_id": f"cover.{name}"},
-                    blocking=True,
-                )
-                for name in ("east", "mara", "bath", "west", "hall")
-            )
+    for name in ("east", "mara", "bath", "west", "hall"):
+        await hass.services.async_call(
+            "cover", "close_cover", {"entity_id": f"cover.{name}"}, blocking=True
         )
-        await _wait_for_write(writer, minimum_calls=25, attempts=300)
 
-    def frame(increment: int, channel: int, command: Command) -> bytes:
-        return encode_packet("1737B", increment, channel, command)
+    expected = []
+    increment = 100
+    for channel in (1, 4, 3, 2):
+        expected += _halts(channel, increment)
+        expected.append(encode_packet("1737B", increment + 5, channel, Command.DOWN))
+        increment += 6
+    expected.append(encode_packet("1737B", increment, 5, Command.DOWN))
+    assert await _sent_after_settling(writer, minimum_calls=25) == expected
+    assert entry.runtime_data.store.current_increment(1) == 125
 
-    # Hall needs no resync and goes first; then East, Mara and Bath side by
-    # side with counter blocks 101-106, 107-112, 113-118; then West alone
-    wave = []
-    for round_index in range(5):
-        wave += [
-            frame(101 + round_index, 1, Command.HALT),
-            frame(107 + round_index, 4, Command.HALT),
-            frame(113 + round_index, 3, Command.HALT),
-        ]
-    assert [packet for _, packet in sent] == [
-        frame(100, 5, Command.UP),
-        *wave,
-        frame(106, 1, Command.UP),
-        frame(112, 4, Command.UP),
-        frame(118, 3, Command.UP),
-        *(frame(increment, 2, Command.HALT) for increment in range(119, 124)),
-        frame(124, 2, Command.UP),
+
+async def test_frames_of_different_covers_keep_the_minimum_gap(
+    hass: HomeAssistant, hass_storage: dict, mock_stick
+) -> None:
+    """Commands of several covers fired together go out 0.5 s apart."""
+    _reader, writer = mock_stick
+    sent = _record_writes(writer)
+    covers = [
+        _cover(1, "East", resync_after_idle=0),
+        _cover(2, "West", resync_after_idle=0),
+        _cover(3, "Bath", resync_after_idle=0),
     ]
-    store = entry.runtime_data.store
-    assert store.current_increment(1) == 125
-    for channel in (1, 2, 3, 4, 5):
-        assert store.channel_gap(1, channel) <= 25
+    await _setup_entry(
+        hass, hass_storage, channels={"1": 99, "2": 99, "3": 99}, subentries=covers
+    )
 
-    # Each cover's own frames are 0.9 s apart in the wave of three (0.3 s per
-    # frame on air), and 0.5 s or more when resyncing alone
-    times: dict[int, list[float]] = {}
-    for time, packet in sent:
-        times.setdefault(int(packet[-9:-7], 16), []).append(time)
-    for channel in (1, 3, 4):
-        spacing = [b - a for a, b in zip(times[channel], times[channel][1:])]
-        assert all(0.85 <= gap <= 1.0 for gap in spacing), (channel, spacing)
-    spacing = [b - a for a, b in zip(times[2], times[2][1:])]
-    assert all(0.49 <= gap <= 0.6 for gap in spacing), spacing
-    # The first wave's covers have their command about 5 s after its first call
-    assert times[3][-1] - times[1][0] < 5.3
+    await hass.services.async_call(
+        "cover",
+        "close_cover",
+        {"entity_id": ["cover.east", "cover.west", "cover.bath"]},
+        blocking=True,
+    )
+    await _wait_for_write(writer, minimum_calls=3)
+
+    assert len(sent) == 3
+    gaps = [b - a for (a, _), (b, _) in zip(sent, sent[1:])]
+    assert all(gap >= 0.49 for gap in gaps), gaps
 
 
 async def test_pairing_ignores_idle_resync(
@@ -563,10 +547,14 @@ async def test_resync_delay_is_reported(
     entry = await _setup_entry(hass, hass_storage)
     hub = entry.runtime_data
     with patch("custom_components.becker_centronic.hub.randrange", return_value=7):
+        # Five HALTs 0.7 s apart, then the command 0.7 s after the last one
         assert await hub.async_move_up(1, 2, resync_after_idle=600) == pytest.approx(
-            6 * 0.7
+            5 * 0.7, abs=0.05
         )
-        assert await hub.async_move_down(1, 2, resync_after_idle=600) == 0.0
+        # A command right behind it waits for the minimum gap
+        assert await hub.async_move_down(
+            1, 2, resync_after_idle=600
+        ) == pytest.approx(5 * 0.7 + 0.5, abs=0.05)
 
 
 async def test_partial_position_stop_waits_for_the_resync(

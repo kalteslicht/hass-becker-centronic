@@ -51,13 +51,14 @@ for a while: **Resync after idle** in the cover's settings (Settings > Devices
 commanded within that time gets the plain command.
 
 The Resync costs about 4 seconds. When several covers are commanded together,
-for example by a scene or a HomeKit automation, their Resyncs run side by
-side, up to three covers at a time: each cover's STOPs stay 0.5-0.9 s apart
-and use consecutive counters, with the other covers' STOPs in between. Three
-covers start after about 5 seconds, a fourth after about 9. The log shows an
-INFO line `Unit 1 channel 3: no command for 12 min, resyncing the receiver`
-(or `no command since start` after a restart), and with debug logging five
-STOP `Sent packet` lines per cover before its command.
+for example by a scene or a HomeKit automation, they are resynced one after
+another, each followed by its command: with four idle covers the last one
+starts about 17 seconds after the first. The stick needs at least 0.5 seconds
+between any two frames, whichever cover they are for; frames sent closer
+together get lost. The log shows an INFO line `Unit 1 channel 3: no command
+for 12 min, resyncing the receiver` (or `no command since start` after a
+restart), and with debug logging five STOP `Sent packet` lines per cover
+before its command.
 
 ## Finding the remote ID of a physical remote
 

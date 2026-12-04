@@ -13,7 +13,6 @@ import logging
 import socket
 from collections import deque
 from collections.abc import Iterable
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from random import randrange
 from typing import Any
@@ -51,10 +50,13 @@ from .storage import UnitStore
 
 _LOGGER = logging.getLogger(__name__)
 
-# Minimum gap between transmitted packets. The stick/receivers drop or garble
-# commands when packets are sent back-to-back (root cause of instability in
-# upstream pybecker, which used a 0.01 s loop).
-TX_GAP = 0.3
+# Minimum gap between any two transmitted packets, whichever cover they are
+# for. Frames closer together get lost: with 0.3 s between frames of different
+# covers, three covers resynced side by side mostly failed (2026-12-04), most
+# likely because the stick drops a packet written while it is still sending
+# the previous one. Upstream pybecker, with a 0.01 s loop, was unstable too.
+# The pairing sequences use the same gap; nothing in them needs tighter spacing.
+TX_GAP = 0.5
 # Hold off transmissions briefly after RF receive traffic.
 RX_HOLDOFF = 0.3
 
@@ -68,17 +70,9 @@ RECENT_PACKETS = 50
 RESYNC_GAP = INCREMENT_WINDOW - 9
 # Five HALTs 0.5-0.9 s apart make receivers adopt the counter (proven with Roto
 # covers by the previous integration; three quick HALTs are not enough there).
+# The gap holds on air, towards frames of other covers too, so covers that
+# need a resync at the same time are resynced one after another.
 RESYNC_FRAMES = 5
-# Bounds (seconds) of the spacing between a receiver's consecutive resync
-# frames. Several covers' resyncs are interleaved, but each cover's own frames
-# stay within these bounds, so at most RESYNC_PERIOD_MAX / TX_GAP covers share
-# one interleaved series.
-RESYNC_PERIOD_MIN = 0.5
-RESYNC_PERIOD_MAX = 0.9
-# Commands arriving within this time of a command that needs a resync are
-# planned together, so their resyncs can be interleaved (HomeKit scenes and
-# automations fire all covers within a few milliseconds).
-BATCH_WINDOW = 0.3
 
 
 class CannotConnect(HomeAssistantError):
@@ -153,16 +147,15 @@ class BeckerHub:
         self._config = config
         self.store = store
         self._parser = PacketParser()
-        # Packets with the minimum time (seconds) since the previous frame on
-        # air before them and the minimum time to the next frame after them
-        self._queue: asyncio.Queue[tuple[bytes, float, float]] = asyncio.Queue(
+        # Packets with the quiet air (seconds) they need on both sides
+        self._queue: asyncio.Queue[tuple[bytes, float]] = asyncio.Queue(
             maxsize=QUEUE_SIZE
         )
-        # Commands collected for planning together (see BATCH_WINDOW)
-        self._batch: list[_Request] = []
-        self._batch_handle: asyncio.TimerHandle | None = None
         # Loop time of the last frame queued per (unit, channel)
         self._last_command: dict[tuple[int, int], float] = {}
+        # Expected loop time and quiet air of the last queued frame on air
+        self._planned_tx_time = float("-inf")
+        self._planned_quiet = 0.0
         self._runner: asyncio.Task | None = None
         self._closed = False
         self._connected = False
@@ -196,8 +189,6 @@ class BeckerHub:
     async def async_stop(self) -> None:
         """Stop the hub and persist counters."""
         self._closed = True
-        # Release callers waiting for a batch; its frames are not sent anymore
-        self._flush_batch()
         if self._runner is not None:
             self._runner.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -263,17 +254,17 @@ class BeckerHub:
     async def _sender(self, writer: asyncio.StreamWriter) -> None:
         """Send queued packets with enforced pacing."""
         while True:
-            packet, gap_before, gap_after = await self._queue.get()
+            packet, quiet = await self._queue.get()
             try:
                 self._next_tx_time = max(
-                    self._next_tx_time, self._last_tx_time + gap_before
+                    self._next_tx_time, self._last_tx_time + quiet
                 )
                 while (delay := self._next_tx_time - self._hass.loop.time()) > 0:
                     await asyncio.sleep(delay)
                 writer.write(packet)
                 await writer.drain()
                 self._last_tx_time = self._hass.loop.time()
-                self._next_tx_time = self._last_tx_time + max(TX_GAP, gap_after)
+                self._next_tx_time = self._last_tx_time + max(TX_GAP, quiet)
                 _LOGGER.debug("Sent packet: %s", packet)
             finally:
                 self._queue.task_done()
@@ -311,6 +302,33 @@ class BeckerHub:
 
     # ---------------------------------------------------------------- sending
 
+    def _queue_command(
+        self, unit: int, channel: int, command: Command, quiet: float = 0.0
+    ) -> float:
+        """Encode one command with the next increment and queue it.
+
+        `quiet` keeps that many seconds free of other frames on air before and
+        after this one. Returns the loop time the frame is expected on air.
+        """
+        increment = self.store.take_increment(unit, channel)
+        packet = encode_packet(self.store.unit_code(unit), increment, channel, command)
+        try:
+            self._queue.put_nowait((packet, quiet))
+        except asyncio.QueueFull as err:
+            raise HomeAssistantError(
+                "Becker Centronic command queue is full; the stick seems unresponsive"
+            ) from err
+        now = self._hass.loop.time()
+        self._last_command[(unit, channel)] = now
+        self._record_packet("tx", unit, channel, command.name.lower())
+        # Follow the sender's pacing (received traffic can add a little)
+        self._planned_tx_time = max(
+            now,
+            self._planned_tx_time + max(TX_GAP, self._planned_quiet, quiet),
+        )
+        self._planned_quiet = quiet
+        return self._planned_tx_time
+
     async def async_send_sequence(
         self,
         unit: int,
@@ -320,7 +338,7 @@ class BeckerHub:
         resync_if_needed: bool = True,
         resync_after_idle: float = 0.0,
     ) -> float:
-        """Queue commands, resyncing the receiver first if needed.
+        """Queue a sequence of commands, resyncing the receiver first if needed.
 
         A resync is needed when the counter has run too far ahead of the
         channel's last frame, or when the channel has had no frame for more
@@ -328,38 +346,24 @@ class BeckerHub:
         on low battery stop taking isolated frames after a quiet period and
         accept again only after the resync series.
 
-        Commands that need a resync, and everything arriving shortly after
-        them, are planned together so several covers' resyncs share the air.
-        Returns the planned delay (seconds) until the first command frame goes
-        on air, for callers that time a later stop from the start of travel.
+        Everything is queued at once, so no frame of another cover lands between
+        a resync's HALTs or between them and the command. Returns the expected
+        delay (seconds) until the first command goes on air, for callers that
+        time a later stop from the start of travel.
         """
-        commands = tuple(commands)
-        key = (unit, channel)
         self._ensure_unit_seeded(unit)
-        if not resync_if_needed:
-            # Pairing and maintenance: behind anything already collected
-            self._flush_batch()
-            self._queue_frames([(key, command, TX_GAP, TX_GAP) for command in commands])
-            return 0.0
         now = self._hass.loop.time()
-        resync = self._needs_resync(unit, channel) or self._is_idle(
-            key, now, resync_after_idle
-        )
-        self._last_command[key] = now
-        if not resync and not self._batch:
-            self._queue_frames([(key, command, TX_GAP, TX_GAP) for command in commands])
-            return 0.0
-        return await self._collect(_Request(key, commands, resync))
-
-    async def _collect(self, request: _Request) -> float:
-        """Add a request to the batch being collected, return its delay."""
-        request.planned = self._hass.loop.create_future()
-        self._batch.append(request)
-        if self._batch_handle is None:
-            self._batch_handle = self._hass.loop.call_later(
-                BATCH_WINDOW, self._flush_batch
-            )
-        return await request.planned
+        if resync_if_needed and (
+            self._needs_resync(unit, channel)
+            or self._is_idle((unit, channel), now, resync_after_idle)
+        ):
+            self._queue_resync_ritual(unit, channel)
+        on_air: float | None = None
+        for command in commands:
+            tx_time = self._queue_command(unit, channel, command)
+            if on_air is None:
+                on_air = tx_time
+        return 0.0 if on_air is None else max(0.0, on_air - now)
 
     def _ensure_unit_seeded(self, unit: int) -> None:
         if not self.store.is_configured(unit):
@@ -394,53 +398,23 @@ class BeckerHub:
         )
         return True
 
-    def _flush_batch(self) -> None:
-        """Plan the collected commands and queue their frames."""
-        if self._batch_handle is not None:
-            self._batch_handle.cancel()
-            self._batch_handle = None
-        batch, self._batch = self._batch, []
-        if not batch:
-            return
-        frames, offsets = _plan(batch)
-        try:
-            self._queue_frames(frames)
-        except HomeAssistantError as err:
-            for request in batch:
-                request.planned.set_exception(err)
-            return
-        for request in batch:
-            request.planned.set_result(offsets.get(id(request), 0.0))
+    def _queue_resync_ritual(self, unit: int, channel: int) -> None:
+        """Queue HALTs with randomized quiet air so the receiver adopts the counter.
 
-    def _queue_frames(self, frames: list[_Frame]) -> None:
-        """Encode frames with the next increments and queue them in order.
-
-        Each frame carries the minimum time since the previous frame on air
-        and the minimum time to the next one. Increments are taken channel by
-        channel, so the frames of one channel get consecutive increments even
-        when they are interleaved on air with other channels' frames.
+        The sender keeps the quiet air on both sides of each HALT, also towards
+        frames of other covers queued ahead or after.
         """
-        channel_order = list(dict.fromkeys(key for key, *_ in frames))
-        increments: dict[int, int] = {}
-        for index in sorted(
-            range(len(frames)), key=lambda i: (channel_order.index(frames[i][0]), i)
-        ):
-            increments[index] = self.store.take_increment(*frames[index][0])
-        for index, ((unit, channel), command, gap_before, gap_after) in enumerate(
-            frames
-        ):
-            packet = encode_packet(
-                self.store.unit_code(unit), increments[index], channel, command
+        for attempt in range(1, RESYNC_FRAMES + 1):
+            # 0.5 to 0.9 seconds between calls (works with Roto covers)
+            quiet = randrange(5, 10) / 10
+            _LOGGER.debug(
+                "Unit %s channel %s resync call #%d (%.1f s quiet air)",
+                unit,
+                channel,
+                attempt,
+                quiet,
             )
-            try:
-                self._queue.put_nowait((packet, gap_before, gap_after))
-            except asyncio.QueueFull as err:
-                raise HomeAssistantError(
-                    "Becker Centronic command queue is full; "
-                    "the stick seems unresponsive"
-                ) from err
-            self._last_command[(unit, channel)] = self._hass.loop.time()
-            self._record_packet("tx", unit, channel, command.name.lower())
+            self._queue_command(unit, channel, Command.HALT, quiet=quiet)
 
     # Cover commands
 
@@ -494,7 +468,6 @@ class BeckerHub:
 
     async def _async_wait_sent(self) -> None:
         """Wait until all queued packets have been transmitted."""
-        self._flush_batch()
         try:
             async with asyncio.timeout(30):
                 await self._queue.join()
@@ -545,104 +518,4 @@ class BeckerHub:
         receivers need 5 spaced out).
         """
         self._ensure_unit_seeded(unit)
-        key = (unit, channel)
-        self._last_command[key] = self._hass.loop.time()
-        await self._collect(_Request(key, (), resync=True))
-
-
-# A planned frame: (unit, channel), command, gap before, gap after (seconds)
-type _Frame = tuple[tuple[int, int], Command, float, float]
-
-
-@dataclass
-class _Request:
-    """Commands for one channel, collected for planning."""
-
-    key: tuple[int, int]
-    commands: tuple[Command, ...]
-    resync: bool
-    planned: asyncio.Future[float] = field(init=False)
-
-
-@dataclass
-class _Channel:
-    """All requests of one channel within a batch."""
-
-    resync: bool = False
-    commands: list[tuple[_Request, Command]] = field(default_factory=list)
-
-
-def _plan(batch: list[_Request]) -> tuple[list[_Frame], dict[int, float]]:
-    """Plan the frames of a batch and each request's delay to its command.
-
-    Channels without a resync get their commands first. Channels that need a
-    resync follow in waves of interleaved series: each round sends one HALT per
-    channel of the wave, the round after the fifth sends each channel's first
-    command, and its further commands follow the wave. Frames are encoded in
-    this order, so each channel's series gets consecutive counters, and its own
-    frames stay RESYNC_PERIOD_MIN to RESYNC_PERIOD_MAX apart.
-    """
-    channels: dict[tuple[int, int], _Channel] = {}
-    for request in batch:
-        channel = channels.setdefault(request.key, _Channel())
-        channel.resync |= request.resync
-        channel.commands.extend((request, command) for command in request.commands)
-
-    frames: list[_Frame] = []
-    offsets: dict[int, float] = {}
-    elapsed = 0.0
-
-    def emit(
-        key: tuple[int, int],
-        command: Command,
-        gap_before: float,
-        request: _Request | None = None,
-    ) -> None:
-        nonlocal elapsed
-        elapsed += gap_before
-        if request is not None:
-            offsets.setdefault(id(request), elapsed)
-        frames.append((key, command, gap_before, TX_GAP))
-
-    for key, channel in channels.items():
-        if not channel.resync:
-            for request, command in channel.commands:
-                emit(key, command, TX_GAP, request)
-
-    resyncing = [key for key, channel in channels.items() if channel.resync]
-    width = max(1, int(RESYNC_PERIOD_MAX / TX_GAP + 1e-9))
-    for start in range(0, len(resyncing), width):
-        wave = resyncing[start : start + width]
-        _LOGGER.debug(
-            "Resync calls for unit/channel %s (%d each)",
-            ", ".join(f"{unit}/{channel}" for unit, channel in wave),
-            RESYNC_FRAMES,
-        )
-        carry = 0.0
-        period = 0.0
-        for round_index in range(RESYNC_FRAMES + 1):
-            # 0.5 to 0.9 seconds between a receiver's calls (works with Roto
-            # covers); a wide wave needs at least TX_GAP per channel
-            period = max(randrange(5, 10) / 10, len(wave) * TX_GAP)
-            for position, key in enumerate(wave):
-                if round_index == 0 and position == 0:
-                    gap = period  # quiet air towards frames before the wave
-                else:
-                    gap = period / len(wave)
-                if round_index < RESYNC_FRAMES:
-                    emit(key, Command.HALT, gap + carry)
-                    carry = 0.0
-                elif commands := channels[key].commands:
-                    request, command = commands[0]
-                    emit(key, command, gap + carry, request)
-                    carry = 0.0
-                else:
-                    carry += gap  # no command: keep the others' spacing
-        if carry:
-            # The wave ends with a HALT: quiet air after it as well
-            frame_key, command, gap_before, _ = frames[-1]
-            frames[-1] = (frame_key, command, gap_before, period)
-        for key in wave:
-            for request, command in channels[key].commands[1:]:
-                emit(key, command, TX_GAP, request)
-    return frames, offsets
+        self._queue_resync_ritual(unit, channel)
